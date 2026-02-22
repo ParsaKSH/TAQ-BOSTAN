@@ -104,15 +104,15 @@ manage_tunnels() {
   colorEcho "Managing existing tunnels..." cyan
   echo "Existing tunnels:"
   shopt -s nullglob
-  local config_files=(/etc/hysteria/iran-config*.yaml)
+  local config_files=(/etc/hysteria/iran-*.yaml)
   shopt -u nullglob
   for cfg in "${config_files[@]}"; do
-    local i="${cfg##*iran-config}"
-    i="${i%.yaml}"
-    echo -e "\n=== Tunnel #${i} ==="
+    local name="${cfg##*/iran-}"
+    name="${name%.yaml}"
+    echo -e "\n=== Tunnel: ${name} ==="
     grep "server:" "$cfg" | cut -d'"' -f2
     grep "auth:"   "$cfg" | cut -d'"' -f2
-    echo "Status: $(systemctl is-active hysteria${i})"
+    echo "Status: $(systemctl is-active "hysteria-${name}")"
   done
 
   echo -e "\nWhat would you like to do?"
@@ -123,35 +123,37 @@ manage_tunnels() {
 
   case "$MANAGE_CHOICE" in
     1)
-      read -rp "Enter tunnel number to edit (1-9): " TUNNEL_NUM
-      if [ -f "/etc/hysteria/iran-config${TUNNEL_NUM}.yaml" ]; then
+      read -rp "Enter tunnel name to edit: " TUNNEL_NAME
+      local cfg="/etc/hysteria/iran-${TUNNEL_NAME}.yaml"
+      if [ -f "$cfg" ]; then
         read -rp "Enter new server address (or press Enter to keep current): " NEW_SERVER
         read -rp "Enter new password       (or press Enter to keep current): " NEW_PASSWORD
         read -rp "Enter new SNI            (or press Enter to keep current): " NEW_SNI
 
-        [ -n "$NEW_SERVER"   ] && sed -i "s|server: .*|server: \"$NEW_SERVER\"|"   "/etc/hysteria/iran-config${TUNNEL_NUM}.yaml"
-        [ -n "$NEW_PASSWORD" ] && sed -i "s|auth: .*|auth: \"$NEW_PASSWORD\"|"     "/etc/hysteria/iran-config${TUNNEL_NUM}.yaml"
-        [ -n "$NEW_SNI"      ] && sed -i "s|sni: .*|sni: \"$NEW_SNI\"|"           "/etc/hysteria/iran-config${TUNNEL_NUM}.yaml"
+        [ -n "$NEW_SERVER"   ] && sed -i "s|server: .*|server: \"$NEW_SERVER\"|"   "$cfg"
+        [ -n "$NEW_PASSWORD" ] && sed -i "s|auth: .*|auth: \"$NEW_PASSWORD\"|"     "$cfg"
+        [ -n "$NEW_SNI"      ] && sed -i "s|sni: .*|sni: \"$NEW_SNI\"|"           "$cfg"
 
-        systemctl restart hysteria${TUNNEL_NUM}
-        colorEcho "Tunnel #${TUNNEL_NUM} updated and restarted." green
+        systemctl restart "hysteria-${TUNNEL_NAME}"
+        colorEcho "Tunnel '${TUNNEL_NAME}' updated and restarted." green
       else
-        colorEcho "Tunnel #${TUNNEL_NUM} does not exist." red
+        colorEcho "Tunnel '${TUNNEL_NAME}' does not exist." red
       fi
       ;;
     2)
-      read -rp "Enter tunnel number to delete (1-9): " TUNNEL_NUM
-      if [ -f "/etc/hysteria/iran-config${TUNNEL_NUM}.yaml" ]; then
-        systemctl stop   hysteria${TUNNEL_NUM}
-        systemctl disable hysteria${TUNNEL_NUM}
-        rm "/etc/hysteria/iran-config${TUNNEL_NUM}.yaml"
-        rm "/etc/systemd/system/hysteria${TUNNEL_NUM}.service"
+      read -rp "Enter tunnel name to delete: " TUNNEL_NAME
+      local cfg="/etc/hysteria/iran-${TUNNEL_NAME}.yaml"
+      if [ -f "$cfg" ]; then
+        systemctl stop   "hysteria-${TUNNEL_NAME}"
+        systemctl disable "hysteria-${TUNNEL_NAME}"
+        rm "$cfg"
+        rm "/etc/systemd/system/hysteria-${TUNNEL_NAME}.service"
         systemctl daemon-reload
-        colorEcho "Tunnel #${TUNNEL_NUM} deleted." green
+        colorEcho "Tunnel '${TUNNEL_NAME}' deleted." green
       else
-        colorEcho "Tunnel #${TUNNEL_NUM} does not exist." red
+        colorEcho "Tunnel '${TUNNEL_NAME}' does not exist." red
       fi
-      sed -i "\%^iran-config${TUNNEL_NUM}\.yaml|%d" "$MAPPING_FILE"
+      sed -i "\%^iran-${TUNNEL_NAME}\.yaml|%d" "$MAPPING_FILE"
       ;;
     3)
       return
@@ -188,23 +190,23 @@ monitor_ports() {
   tcp_ports=$(netstat -tln 2>/dev/null)
   udp_ports=$(netstat -uln 2>/dev/null)
   
-  # Use glob-based discovery instead of iterating 1..9
+  # Use glob-based discovery
   shopt -s nullglob
-  local config_files=(/etc/hysteria/iran-config*.yaml)
+  local config_files=(/etc/hysteria/iran-*.yaml)
   shopt -u nullglob
   
   for cfg in "${config_files[@]}"; do
-    local i="${cfg##*iran-config}"
-    i="${i%.yaml}"
+    local name="${cfg##*/iran-}"
+    name="${name%.yaml}"
     ((found++))
 
-    echo "🔵 Tunnel #${i}"
+    echo "🔵 Tunnel: ${name}"
     echo "----------------------------------------"
 
     local srv
     srv=$(grep "server:" "$cfg" | cut -d'"' -f2)
     echo "📡 Server: $srv"
-    if systemctl is-active --quiet hysteria${i}; then
+    if systemctl is-active --quiet "hysteria-${name}"; then
       echo "🟢 Service: Active"
     else
       echo "🔴 Service: Inactive"
@@ -253,6 +255,210 @@ monitor_ports() {
   set -o pipefail
 }
 
+# ------------------ View Logs Function ------------------
+view_logs() {
+  colorEcho "=== View Tunnel Logs ===" cyan
+  shopt -s nullglob
+  local config_files=(/etc/hysteria/iran-*.yaml)
+  shopt -u nullglob
+
+
+  if [ ${#config_files[@]} -eq 0 ]; then
+    colorEcho "No tunnels found!" yellow
+    sleep 2
+    return
+  fi
+
+  local options=()
+  local names=()
+  local i=1
+  for cfg in "${config_files[@]}"; do
+    local name="${cfg##*/iran-}"
+    name="${name%.yaml}"
+    options+=("$i | $name")
+    names+=("$name")
+    ((i++))
+  done
+  options+=("A | All Tunnels")
+  options+=("B | Back")
+
+  draw_menu "Select Tunnel for Logs" "${options[@]}"
+  read -rp "> " LOG_CHOICE
+
+  if [[ "$LOG_CHOICE" =~ ^[Bb]$ ]]; then
+    return
+  fi
+
+  local filter_cmd="cat"
+  # Optional: Add color highlighting for keywords
+  if command -v grep &> /dev/null; then
+    filter_cmd="grep --color=always -E 'error|failed|connected|accepted|accepted|auth|Hysteria|$'"
+  fi
+
+  if [[ "$LOG_CHOICE" =~ ^[Aa]$ ]]; then
+    clear
+    colorEcho "--- Logs for All Tunnels (last 50 lines) ---" magenta
+    for name in "${names[@]}"; do
+      echo -e "\n🔵 Tunnel: ${name}"
+      sudo journalctl -u "hysteria-${name}" -n 50 --no-pager | eval "$filter_cmd"
+    done
+  elif [[ "$LOG_CHOICE" =~ ^[0-9]+$ ]] && [ "$LOG_CHOICE" -le "${#names[@]}" ]; then
+    local selected_name="${names[$((LOG_CHOICE-1))]}"
+    clear
+    colorEcho "--- Logs for Tunnel: ${selected_name} (last 100 lines) ---" magenta
+    sudo journalctl -u "hysteria-${selected_name}" -n 100 --no-pager | eval "$filter_cmd"
+  else
+    colorEcho "Invalid option." red
+    sleep 2
+    return
+  fi
+
+  colorEcho "Press Enter to return to menu..." green
+  read -r
+}
+
+# ------------------ View Tunnel Information Function ------------------
+view_tunnel_info() {
+  colorEcho "=== View Tunnel Information ===" cyan
+  shopt -s nullglob
+  local config_files=(/etc/hysteria/iran-*.yaml)
+  shopt -u nullglob
+
+  if [ ${#config_files[@]} -eq 0 ]; then
+    colorEcho "No tunnels found!" yellow
+    sleep 2
+    return
+  fi
+
+  for cfg in "${config_files[@]}"; do
+    local name="${cfg##*/iran-}"
+    name="${name%.yaml}"
+    
+    echo -e "\n$(printf -- '═%.0s' {1..50})"
+    colorEcho "Tunnel Name: ${name}" magenta
+    echo "$(printf -- '─%.0s' {1..50})"
+    
+    local server=$(grep "server:" "$cfg" | cut -d'"' -f2)
+    local auth=$(grep "auth:" "$cfg" | cut -d'"' -f2)
+    local sni=$(grep "sni:" "$cfg" | cut -d'"' -f2)
+    
+    echo -e "📡 Server   : \e[33m${server}\e[0m"
+    echo -e "🔑 Password : \e[33m${auth}\e[0m"
+    echo -e "🌐 SNI      : \e[33m${sni}\e[0m"
+    
+    echo -e "\n🔌 Forwarded Ports:"
+    echo "  TCP:"
+    grep -A50 "tcpForwarding:" "$cfg" | grep "listen:" | awk '{print "    - "$NF}'
+    echo "  UDP:"
+    grep -A50 "udpForwarding:" "$cfg" | grep "listen:" | awk '{print "    - "$NF}'
+    
+    echo "$(printf -- '═%.0s' {1..50})"
+  done
+
+  echo ""
+  colorEcho "Press Enter to return to menu..." green
+  read -r
+}
+
+# ------------------ Restart Management Function ------------------
+restart_management() {
+  colorEcho "=== Restart Management ===" cyan
+  shopt -s nullglob
+  local config_files=(/etc/hysteria/iran-*.yaml)
+  shopt -u nullglob
+
+  if [ ${#config_files[@]} -eq 0 ]; then
+    colorEcho "No tunnels found!" yellow
+    sleep 2
+    return
+  fi
+
+  local options=()
+  local names=()
+  local i=1
+  for cfg in "${config_files[@]}"; do
+    local name="${cfg##*/iran-}"
+    name="${name%.yaml}"
+    options+=("$i | $name")
+    names+=("$name")
+    ((i++))
+  done
+  options+=("A | All Tunnels")
+  options+=("B | Back")
+
+  draw_menu "Select Tunnel to Restart" "${options[@]}"
+  read -rp "> " CHOICE
+
+  if [[ "$CHOICE" =~ ^[Bb]$ ]]; then
+    return
+  fi
+
+  if [[ "$CHOICE" =~ ^[Aa]$ ]]; then
+    colorEcho "Restarting all tunnels..." yellow
+    for name in "${names[@]}"; do
+      systemctl restart "hysteria-${name}"
+      echo "Restarted: ${name}"
+    done
+  elif [[ "$CHOICE" =~ ^[0-9]+$ ]] && [ "$CHOICE" -le "${#names[@]}" ]; then
+    local selected_name="${names[$((CHOICE-1))]}"
+    colorEcho "Restarting tunnel: ${selected_name}..." yellow
+    systemctl restart "hysteria-${selected_name}"
+    colorEcho "Done." green
+  else
+    colorEcho "Invalid option." red
+    sleep 2
+    return
+  fi
+  sleep 2
+}
+
+# ------------------ Cronjob Management Function ------------------
+manage_cronjobs() {
+  while true; do
+    draw_menu "Cronjob Management" \
+      "1 | Show Current Cronjobs" \
+      "2 | Enable Daily Restart (04:00 AM) for All Tunnels" \
+      "3 | Disable All Hysteria Cronjobs" \
+      "4 | Back"
+    read -rp "> " CRON_CHOICE
+
+    case "$CRON_CHOICE" in
+      1)
+        clear
+        colorEcho "Current Hysteria Cronjobs:" magenta
+        crontab -l 2>/dev/null | grep "hysteria" || echo "No hysteria cronjobs found."
+        echo ""
+        read -rp "Press Enter to continue..."
+        ;;
+      2)
+        local CRON_CMD="0 4 * * * systemctl restart hysteria-*.service"
+        local TMP_CRON=$(mktemp)
+        crontab -l 2>/dev/null | grep -v "hysteria-*.service" > "$TMP_CRON" || true
+        echo "$CRON_CMD" >> "$TMP_CRON"
+        crontab "$TMP_CRON"
+        rm -f "$TMP_CRON"
+        colorEcho "Daily restart cronjob enabled at 04:00 AM." green
+        sleep 2
+        ;;
+      3)
+        local TMP_CRON=$(mktemp)
+        crontab -l 2>/dev/null | grep -v "hysteria" > "$TMP_CRON" || true
+        crontab "$TMP_CRON"
+        rm -f "$TMP_CRON"
+        colorEcho "All Hysteria cronjobs disabled." green
+        sleep 2
+        ;;
+      4)
+        return
+        ;;
+      *)
+        colorEcho "Invalid selection." red
+        sleep 2
+        ;;
+    esac
+  done
+}
+
 # ------------------ Server Type Menu ------------------
 while true; do
 draw_menu "Server Type Selection" \
@@ -265,9 +471,13 @@ draw_menu "Server Type Selection" \
       while true; do
         draw_menu "Iranian Server Options" \
           "1 | Create New Tunnel" \
-          "2 | Edit tunnel list" \
+          "2 | Edit Tunnel List" \
           "3 | Monitor Traffic Ports" \
-          "4 | Exit"
+          "4 | View System Logs" \
+          "5 | View Tunnel Information" \
+          "6 | Restart Management" \
+          "7 | Cronjob Management" \
+          "8 | Exit"
         read -rp "> " IRAN_CHOICE
         case "$IRAN_CHOICE" in
           1) 
@@ -279,11 +489,23 @@ draw_menu "Server Type Selection" \
           3) 
             monitor_ports     
             ;;
-          4) 
+          4)
+            view_logs
+            ;;
+          5)
+            view_tunnel_info
+            ;;
+          6)
+            restart_management
+            ;;
+          7)
+            manage_cronjobs
+            ;;
+          8) 
             colorEcho "Exiting..." yellow; exit 0 
             ;;
           *) 
-            colorEcho "Invalid selection. Please enter 1, 2, 3, or 4." red 
+            colorEcho "Invalid selection. Please enter 1-8." red 
             ;;
         esac
       done
@@ -305,20 +527,6 @@ done
 # ------------------ IP Version Menu (Only for Iran) ------------------
 if [ "$SERVER_TYPE" == "iran" ]; then
   while true; do
-    # Scan for existing tunnels and find the next available number using glob
-    NEXT_TUNNEL=1
-    shopt -s nullglob
-    for cfg in /etc/hysteria/iran-config*.yaml; do
-      num="${cfg##*iran-config}"
-      num="${num%.yaml}"
-      if (( num >= NEXT_TUNNEL )); then
-        NEXT_TUNNEL=$((num + 1))
-      fi
-    done
-    shopt -u nullglob
-    
-    colorEcho "Next available tunnel number: $NEXT_TUNNEL" cyan
-    
     draw_menu "IP Version Selection" \
       "1 | IPv4" \
       "2 | IPv6" \
@@ -328,12 +536,10 @@ if [ "$SERVER_TYPE" == "iran" ]; then
     case "$IP_VERSION_CHOICE" in
       1)
         REMOTE_IP="0.0.0.0"
-        export NEXT_TUNNEL
         break
         ;;
       2)
         REMOTE_IP="[::]"
-        export NEXT_TUNNEL
         break
         ;;
       3)
@@ -515,6 +721,8 @@ elif [ "$SERVER_TYPE" == "iran" ]; then
 
   for (( i=1; i<=SERVER_COUNT; i++ )); do
     colorEcho "Foreign server #$i:" cyan
+    
+    read -p "Enter a custom name for this tunnel (e.g., london): " TUNNEL_NAME
     while true; do
       read -p "Enter IP Address or Domain for Foreign server: " SERVER_ADDRESS
       if [[ "$SERVER_ADDRESS" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -565,8 +773,8 @@ elif [ "$SERVER_TYPE" == "iran" ]; then
     done
 
     # Create configuration and service files for each tunnel
-    CONFIG_FILE="/etc/hysteria/iran-config${i}.yaml"
-    SERVICE_FILE="/etc/systemd/system/hysteria${i}.service"
+    CONFIG_FILE="/etc/hysteria/iran-${TUNNEL_NAME}.yaml"
+    SERVICE_FILE="/etc/systemd/system/hysteria-${TUNNEL_NAME}.service"
 
     cat << EOF | sudo tee "$CONFIG_FILE" > /dev/null
 server: "$SERVER_ADDRESS:$PORT"
@@ -584,7 +792,7 @@ EOF
 
     cat << EOF | sudo tee "$SERVICE_FILE" > /dev/null
 [Unit]
-Description=Hysteria2 Client $i
+Description=Hysteria2 Client ${TUNNEL_NAME}
 After=network.target
 
 [Service]
@@ -593,29 +801,29 @@ ExecStart=/usr/local/bin/hysteria client -c $CONFIG_FILE
 Restart=always
 RestartSec=5
 LimitNOFILE=1048576
-StandardOutput=file:/var/log/hysteria${i}.log
-StandardError=file:/var/log/hysteria${i}.err
+StandardOutput=file:/var/log/hysteria-${TUNNEL_NAME}.log
+StandardError=file:/var/log/hysteria-${TUNNEL_NAME}.err
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
     sudo systemctl daemon-reload
-    sudo systemctl enable --now hysteria${i}
-    sudo systemctl reload-or-restart hysteria${i}
+    sudo systemctl enable --now "hysteria-${TUNNEL_NAME}"
+    sudo systemctl reload-or-restart "hysteria-${TUNNEL_NAME}"
 
     
     # Add cron job for each tunnel
 
-    echo "iran-config${i}.yaml|hysteria${i}|${FORWARDED_PORTS}" \
+    echo "iran-${TUNNEL_NAME}.yaml|hysteria-${TUNNEL_NAME}|${FORWARDED_PORTS}" \
     | sudo tee -a "$MAPPING_FILE" > /dev/null
-    colorEcho "Tunnel $i setup completed." green
+    colorEcho "Tunnel '${TUNNEL_NAME}' setup completed." green
   done
 # ====== Set up per-config iptables counters ======
 while IFS='|' read -r cfg service ports; do
-  idx="${cfg##*config}"      # => "1.yaml"
-  idx="${idx%%.*}"           # => "1"
-  chain="HYST${idx}"         # => "HYST1"
+  name="${cfg##*iran-}"
+  name="${name%.yaml}"
+  chain="HYST${name}"
   sudo iptables -t mangle -N "$chain" 2>/dev/null || sudo iptables -t mangle -F "$chain"
   sudo iptables -t mangle -A "$chain" -j RETURN
   IFS=',' read -ra PARR <<< "$ports"
